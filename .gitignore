@@ -1,0 +1,62 @@
+# ---- Videos & media (never commit footage: size + copyright) ----
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.m4v
+*.webm
+*.wmv
+*.flv
+*.mpg
+*.mpeg
+*.ts
+*.mxf
+
+# Working folders: keep the folders, ignore their contents
+input/*
+!input/.gitkeep
+output/*
+!output/.gitkeep
+
+# ---- Third-party model code & weights (fetched by the user, see README) ----
+third_party/
+modelscope/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+pretrain/
+
+# ---- Python / uv ----
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---- Run artifacts ----
+*.log
+nohup.out
+
+# ---- Secrets / local config ----
+.env
+.env.*
+.claude/settings.local.json
+
+# ---- Editors & OS ----
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
