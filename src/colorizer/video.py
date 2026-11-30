@@ -100,10 +100,14 @@ def even_size(info: VideoInfo) -> tuple[int, int]:
 
 
 def read_yuv(path: str | Path, info: VideoInfo, start: float | None = None,
-             duration: float | None = None) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """Yield native (Y, U, V) uint8 planes: Y is (H, W), U/V are (H/2, W/2). No color conversion."""
+             duration: float | None = None,
+             filters: list[str] | None = None) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Yield native (Y, U, V) uint8 planes: Y is (H, W), U/V are (H/2, W/2). No color conversion.
+    filters: extra size-preserving ffmpeg -vf filters (e.g. restoration), applied after the crop."""
     w, h = even_size(info)
-    vf = ["-vf", f"crop={w}:{h}:0:0"] if (w, h) != (info.width, info.height) else []
+    chain = [f"crop={w}:{h}:0:0"] if (w, h) != (info.width, info.height) else []
+    chain += filters or []
+    vf = ["-vf", ",".join(chain)] if chain else []
     cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
            *_seek_args(start, None), "-i", str(path), *_seek_args(None, duration),
            *vf, "-an", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
@@ -141,7 +145,8 @@ class FrameWriter:
     def __init__(self, out_path: str | Path, width: int, height: int, fps: float,
                  audio_src: str | Path | None = None, start: float | None = None,
                  duration: float | None = None, crf: int = 18, preset: str = "medium",
-                 pix_fmt: str = "bgr24", encoder: str = "x264"):
+                 pix_fmt: str = "bgr24", encoder: str = "x264",
+                 filters: list[str] | None = None):
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
         self.pix_fmt = pix_fmt
         # Tag the raw input itself as BT.709 limited range so ffmpeg passes YUV through
@@ -154,6 +159,8 @@ class FrameWriter:
         if audio_src:
             cmd += [*_seek_args(start, duration), "-i", str(audio_src),
                     "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "aac", "-b:a", "192k"]
+        if filters:  # size-preserving filters on the frames before encoding
+            cmd += ["-vf", ",".join(filters)]
         if encoder == "nvenc":
             cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq",
                     "-rc", "vbr", "-cq", str(crf), "-b:v", "0"]

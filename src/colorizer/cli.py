@@ -18,6 +18,7 @@ from tqdm import tqdm
 
 from .flow import FlowSmoother, MotionFlicker, MotionTracker
 from .pipeline import keyframe_schedule
+from .restore import PRESETS, restore_filters
 from .temporal import ChromaSmoother, SceneCutDetector, flicker_score
 from .video import FrameWriter, even_size, ffmpeg_exe, pick_encoder, probe, read_yuv
 
@@ -41,6 +42,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--guide-eps", type=float, default=1e-2,
                    help="guided upsampling edge threshold; larger = smoother color, less grain")
     p.add_argument("--saturation", type=float, default=1.0, help="color strength multiplier")
+    p.add_argument("--restore", choices=PRESETS, default="off",
+                   help="clean up the B/W picture first: light = sharpen, film = gentle denoise + "
+                        "sharpen, ai = Real-ESRGAN AI restore (much sharper, ~5 frames/s)")
+    p.add_argument("--ai-denoise", type=float, default=0.5,
+                   help="--restore ai: grain removal 0..1; higher = cleaner but flatter texture")
+    p.add_argument("--sharpen", type=float, default=None,
+                   help="sharpening strength 0..1 (overrides the --restore preset; 0 = none)")
+    p.add_argument("--deflicker", action="store_true",
+                   help="even out frame-to-frame brightness pumping (very old footage)")
     p.add_argument("--warmth", type=float, default=8.0,
                    help="cream tint for near-white highlights (Lab b units); 0 = raw model, <0 = cooler")
     p.add_argument("--highlight-desat", type=float, default=0.6,
@@ -74,6 +84,7 @@ def run(args: argparse.Namespace) -> dict:
         sys.exit(f"--start {args.start:g}s is past the end of {args.input} "
                  f"({info.duration:.1f}s long)")
     w, h = even_size(info)
+    filters = restore_filters(args.restore, args.sharpen, args.deflicker)
     span = args.duration or max(info.duration - (args.start or 0), 0)
     total = int(round(span * info.fps)) or None
     encoder = pick_encoder(args.encoder)
@@ -82,10 +93,20 @@ def run(args: argparse.Namespace) -> dict:
     t0 = time.time()
     model = load_model(args.model, device=device, threads=args.threads)
     colorizer = Colorizer(model, input_size=args.size, device=device, half=args.half)
+    ai = None
+    if args.restore == "ai":
+        from .ai_sharpen import AISharpener
+        ai = AISharpener(device, denoise=args.ai_denoise)
     load_s = time.time() - t0
     print(f"model={args.model} device={device} fp16={colorizer.half} size={args.size} "
           f"stride={args.stride} batch={args.batch} encoder={encoder} ffmpeg={ffmpeg_exe()} "
-          f"load={load_s:.1f}s input={w}x{h}@{info.fps}fps frames≈{total}", file=sys.stderr)
+          f"load={load_s:.1f}s input={w}x{h}@{info.fps}fps frames≈{total} "
+          f"restore={args.restore} filters={','.join(filters) or '-'}", file=sys.stderr)
+    post_filters = []
+    if ai:
+        from .ai_sharpen import POST_FILTERS as post_filters
+    if ai and device.type != "cuda":
+        print("warning: --restore ai on CPU is very slow (seconds per frame)", file=sys.stderr)
 
     smoother = ChromaSmoother(args.smooth) if args.flow == "off" else FlowSmoother(args.smooth)
     # Optical flow is needed for motion-tracked smoothing, and for the flicker_warped stats when
@@ -107,9 +128,11 @@ def run(args: argparse.Namespace) -> dict:
 
     def reader():
         try:
-            for y, u, v in read_yuv(args.input, info, args.start, args.duration):
+            for y, u, v in read_yuv(args.input, info, args.start, args.duration, filters):
                 if stop.is_set():
                     break
+                if ai:
+                    y = ai(y)
                 gray = y_to_gray_small(y, args.size)
                 gray_full = y_to_gray_small(y, u.shape)  # guide for color upsampling
                 # cut detector works on a 0..100 lightness-like scale
@@ -135,7 +158,8 @@ def run(args: argparse.Namespace) -> dict:
     writer = FrameWriter(args.output, out_w, h, info.fps,
                          audio_src=None if (args.no_audio or not info.has_audio) else args.input,
                          start=args.start, duration=args.duration, crf=args.crf,
-                         pix_fmt="yuv420p", encoder=encoder)
+                         pix_fmt="yuv420p", encoder=encoder,
+                         filters=post_filters if ai else None)
 
     def make_chroma(it, ab_s):
         y, u0, v0, gray_full, _ = it.payload
@@ -211,7 +235,8 @@ def run(args: argparse.Namespace) -> dict:
         "input": str(args.input), "output": str(args.output), "model": args.model,
         "device": str(device), "size": args.size, "smooth": args.smooth, "flow": args.flow,
         "guide_radius": args.guide_radius, "guide_eps": args.guide_eps,
-        "saturation": args.saturation,
+        "saturation": args.saturation, "restore": args.restore, "restore_filters": filters,
+        "deflicker": args.deflicker, "ai_denoise": args.ai_denoise if ai else None,
         "stride": args.stride, "batch": args.batch, "half": colorizer.half, "encoder": encoder,
         "warmth": args.warmth, "highlight_desat": args.highlight_desat,
         "frames": n, "keyframes": n_keys, "fps": info.fps, "model_load_s": round(load_s, 1),
@@ -240,6 +265,10 @@ def main(argv: list[str] | None = None) -> None:
         args.smooth = 0.6 if args.flow == "off" else 0.9
     if not 0.0 <= args.smooth < 1.0:
         sys.exit("--smooth must be in [0, 1)")
+    if args.sharpen is not None and not 0.0 <= args.sharpen <= 1.0:
+        sys.exit("--sharpen must be in [0, 1]")
+    if not 0.0 <= args.ai_denoise <= 1.0:
+        sys.exit("--ai-denoise must be in [0, 1]")
     run(args)
 
 

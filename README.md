@@ -101,6 +101,8 @@ That's it: GPU, half precision, NVENC (if available) and the original audio are 
 | Settings | Speed | 2-hour film |
 |---|---|---|
 | Defaults (`--size 384 --stride 4`) | ~40 frames/s | **~1.3 h** |
+| Defaults + `--restore film` | ~36 frames/s | ~1.5 h |
+| Defaults + `--restore ai` | ~4.5 frames/s | ~11 h (meant for short clips) |
 | More color detail (`--size 512`) | ~25 frames/s | ~2 h |
 | Best quality (`--size 512 --stride 3`) | ~19 frames/s | ~3 h (estimate) |
 | CPU only, defaults | ~2–3 frames/s | ~day (estimate) |
@@ -119,11 +121,15 @@ That's it: GPU, half precision, NVENC (if available) and the original audio are 
 | `--guide-radius` | `4` | Color edges follow the full-resolution picture (luma-guided upsampling). `0` = plain blurry upscaling. |
 | `--guide-eps` | `0.01` | Edge sensitivity of the above. Lower = crisper color edges but more film grain in the color; higher = smoother. |
 | `--saturation` | `1.0` | Color strength, e.g. `1.2` for more vivid colors. |
+| `--restore` | `off` | Clean up the black-and-white picture before colorizing (the output keeps its detail, so this is what makes the output sharper): `light` = sharpen, `film` = gentle grain reduction, then sharpen, `ai` = AI restoration (Real-ESRGAN, BSD-3): much sharper and cleaner, but ~10× slower; flat areas can look slightly "painted". Weights (~10 MB) download to `~/.cache/colorizer` on first use; peak GPU memory ~2.8 GB in total (tested at 1440×1080). |
+| `--ai-denoise` | `0.5` | With `--restore ai`: grain removal 0–1. Higher = cleaner but flatter texture. |
+| `--sharpen` | preset | Sharpening strength 0–1 (overrides the `--restore` preset; `0` = none). |
+| `--deflicker` | off | Evens out frame-to-frame brightness pumping in very old footage. Can dim fades on normal films. |
 | `--warmth` | `8` | Cream tint for near-white areas. `0` = raw model, higher = creamier whites. |
 | `--highlight-desat` | `0.6` | Removes stray color from near-white highlights (0–1). |
 | `--cut-threshold` | `12` | Scene-cut sensitivity. Lower = detects more cuts. |
 | `--start`, `--duration` | – | Process only a segment (seconds). |
-| `--side-by-side` | off | Output original \| colorized. |
+| `--side-by-side` | off | Output original \| colorized. With `--restore`, the left half shows the cleaned-up original. |
 | `--encoder` | `auto` | `nvenc` (GPU), `x264` (CPU), or `auto`. |
 | `--crf` | `18` | Video quality, lower = better and bigger. `20–23` gives noticeably smaller files. |
 | `--batch` | `4` | Frames per GPU call. 4 is the maximum that fits in 4 GB VRAM at 512. |
@@ -138,6 +144,10 @@ That's it: GPU, half precision, NVENC (if available) and the original audio are 
 - **Colors flicker?** Raise `--smooth` (e.g. `0.95`) or try `--flow medium`.
 - **Colors look washed out?** Try `--saturation 1.2`.
 - **Color bleeds over edges / looks blurry?** Lower `--guide-eps` (e.g. `0.003`) or try `--size 512`.
+- **Output looks soft or grainy?** Try `--restore film`. Looks waxy → `--restore light`. White halos on
+  edges → `--sharpen 0.2`. Brightness pumps (very old film) → add `--deflicker`. Maximum sharpness for a short clip → `--restore ai`
+  (too plastic → `--ai-denoise 0.3`; still grainy → `0.8`). Sharpening cannot bring back
+  detail the source never had (e.g. an old SD transfer scaled up to 1080p); it only firms up edges.
 - **Colors bleed after a fast camera move?** Lower `--stride` (e.g. `2`).
 - **Colors leak across a scene change?** Lower `--cut-threshold` (e.g. `8`).
 - **Best possible quality, time is no issue:** `--size 512 --stride 3`.

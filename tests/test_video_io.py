@@ -71,6 +71,23 @@ def test_read_yuv_crops_odd_size(tmp_path):
     assert y.shape == (90, 160) and u.shape == (45, 80)
 
 
+def test_read_yuv_filters_keep_size_and_sharpen(tmp_path):
+    """A blurred vertical edge gets steeper with the cas sharpen filter; size/count unchanged."""
+    clip = tmp_path / "edge.mp4"
+    subprocess.run([ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", "color=c=black:size=80x90:rate=10:duration=1", "-f", "lavfi",
+                    "-i", "color=c=white:size=80x90:rate=10:duration=1",
+                    "-filter_complex", "[0][1]hstack,gblur=sigma=3,format=yuv420p",
+                    "-c:v", "libx264", "-crf", "0", str(clip)], check=True)
+    info = probe(clip)
+    plain = list(read_yuv(clip, info))
+    sharp = list(read_yuv(clip, info, filters=["hqdn3d=2:0:4:0", "cas=strength=1:planes=1"]))
+    assert len(sharp) == len(plain) == 10
+    assert sharp[0][0].shape == plain[0][0].shape == (90, 160)
+    grad = lambda y: float(np.abs(np.diff(y[45].astype(np.float32))).max())  # noqa: E731
+    assert grad(sharp[5][0]) > grad(plain[5][0]) + 1
+
+
 def test_yuv_writer_roundtrip(tmp_path):
     out = tmp_path / "o.mp4"
     with FrameWriter(out, 64, 32, 5, pix_fmt="yuv420p", encoder="x264") as w:
