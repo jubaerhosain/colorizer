@@ -3,8 +3,14 @@
 Turn a black-and-white video into a color video, locally and for free, using the
 [DDColor](https://github.com/piddnad/DDColor) model plus temporal smoothing to keep colors steady.
 
-Measured on this laptop (Ryzen 7 4800H, RTX 3050 Laptop 4 GB): a **2h16m, 1080p film colorized in
-1 h 15 min** (about 46 frames/s), with the original audio kept.
+![Before/after: San Francisco's Market Street in 1906, original black-and-white on the left, colorized on the right](docs/demo_market_street_1906.jpg)
+
+<sub>*A Trip Down Market Street* (1906), Library of Congress print, public domain
+([Wikimedia Commons](https://commons.wikimedia.org/wiki/File:A_Trip_Down_Market_Street_(Library_of_Congress_Print).webm)).
+Colorized with the default settings: `uv run colorize market_street.webm -o out.mp4`.</sub>
+
+Measured on a laptop with a Ryzen 7 4800H and an RTX 3050 Laptop GPU (4 GB): a **2h16m, 1080p film
+colorized in 1 h 15 min** (about 46 frames/s), with the original audio kept.
 
 ---
 
