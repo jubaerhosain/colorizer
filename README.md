@@ -84,6 +84,8 @@ That's it: GPU, half precision, NVENC (if available) and the original audio are 
    watch -n 2 nvidia-smi                 # GPU load, memory, temperature
    ```
 5. When it finishes, `output/input_color.json` holds the run stats (frames, time, scene cuts, flicker).
+   `flicker_warped` measures color change on moving objects (lower = steadier); compare it with
+   `flicker_warped_raw` (the model's own output).
 
 ### Before a long run
 - **Plug in the laptop and turn off sleep/suspend.** Runs **cannot resume**: an interruption means
@@ -98,7 +100,8 @@ That's it: GPU, half precision, NVENC (if available) and the original audio are 
 
 | Settings | Speed | 2-hour film |
 |---|---|---|
-| Defaults (`--size 384 --stride 4`) | ~46 frames/s | **~1.2 h** |
+| Defaults (`--size 384 --stride 4`) | ~40 frames/s | **~1.3 h** |
+| More color detail (`--size 512`) | ~25 frames/s | ~2 h |
 | Best quality (`--size 512 --stride 3`) | ~19 frames/s | ~3 h (estimate) |
 | CPU only, defaults | ~2–3 frames/s | ~day (estimate) |
 
@@ -111,7 +114,11 @@ That's it: GPU, half precision, NVENC (if available) and the original audio are 
 | `--model` | `large` | `large` (best), `tiny` (faster, weaker color), `artistic` (more vivid) |
 | `--size` | `384` | Model input resolution. `512` = most accurate, `256` = fastest. Output resolution is never reduced. |
 | `--stride` | `4` | Run the model on every Nth frame (plus every scene cut) and blend color in between. Higher = faster *and* steadier. Too high may lag on fast motion. |
-| `--smooth` | `0.6` | Temporal color smoothing, 0–0.9. Higher = steadier but slower to react. `0` = off. |
+| `--smooth` | `0.9` | Temporal color smoothing, 0 to just below 1 (default `0.6` with `--flow off`). The previous frame's color is carried along the motion (optical flow) wherever the tracking is reliable; new or uncovered areas take the model's color at once. Higher = steadier. `0` = off. |
+| `--flow` | `fast` | Motion tracking quality: `ultrafast`, `fast`, `medium`, or `off` (old per-pixel smoothing, no motion tracking). |
+| `--guide-radius` | `4` | Color edges follow the full-resolution picture (luma-guided upsampling). `0` = plain blurry upscaling. |
+| `--guide-eps` | `0.01` | Edge sensitivity of the above. Lower = crisper color edges but more film grain in the color; higher = smoother. |
+| `--saturation` | `1.0` | Color strength, e.g. `1.2` for more vivid colors. |
 | `--warmth` | `8` | Cream tint for near-white areas. `0` = raw model, higher = creamier whites. |
 | `--highlight-desat` | `0.6` | Removes stray color from near-white highlights (0–1). |
 | `--cut-threshold` | `12` | Scene-cut sensitivity. Lower = detects more cuts. |
@@ -121,13 +128,16 @@ That's it: GPU, half precision, NVENC (if available) and the original audio are 
 | `--crf` | `18` | Video quality, lower = better and bigger. `20–23` gives noticeably smaller files. |
 | `--batch` | `4` | Frames per GPU call. 4 is the maximum that fits in 4 GB VRAM at 512. |
 | `--device` | auto | `cuda` or `cpu`. |
+| `--workers` | `3` | CPU threads for color conversion. |
 | `--no-audio` | off | Drop the audio track. |
 | `--stats FILE` | – | Write run statistics as JSON. |
 
 ### Tuning the look
 - **Whites look lavender/blue?** Raise `--warmth` (e.g. `12`) or `--highlight-desat` (e.g. `0.8`).
 - **Colors too yellow in bright areas?** Lower `--warmth` (e.g. `3`, or `0`).
-- **Colors flicker?** Raise `--smooth` (e.g. `0.75`) or `--stride` (e.g. `5`).
+- **Colors flicker?** Raise `--smooth` (e.g. `0.95`) or try `--flow medium`.
+- **Colors look washed out?** Try `--saturation 1.2`.
+- **Color bleeds over edges / looks blurry?** Lower `--guide-eps` (e.g. `0.003`) or try `--size 512`.
 - **Colors bleed after a fast camera move?** Lower `--stride` (e.g. `2`).
 - **Colors leak across a scene change?** Lower `--cut-threshold` (e.g. `8`).
 - **Best possible quality, time is no issue:** `--size 512 --stride 3`.

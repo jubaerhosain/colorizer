@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import queue
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
 import numpy as np
 from tqdm import tqdm
 
+from .flow import FlowSmoother, MotionFlicker, MotionTracker
 from .pipeline import keyframe_schedule
 from .temporal import ChromaSmoother, SceneCutDetector, flicker_score
 from .video import FrameWriter, even_size, ffmpeg_exe, pick_encoder, probe, read_yuv
@@ -28,7 +31,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="large", help="large | tiny | artistic | <HF repo id>")
     p.add_argument("--size", type=int, default=384,
                    help="model input size: 512 best, 384 default (1.7x faster), 256 fastest")
-    p.add_argument("--smooth", type=float, default=0.6, help="chroma EMA alpha in [0,1); 0 = off")
+    p.add_argument("--smooth", type=float, default=None,
+                   help="temporal color smoothing in [0,1): how much of the previous frame's color "
+                        "(motion-tracked) is kept; 0 = off. Default 0.9 (0.6 with --flow off)")
+    p.add_argument("--flow", choices=["fast", "medium", "ultrafast", "off"], default="fast",
+                   help="optical-flow quality for motion-tracked smoothing; off = plain per-pixel EMA")
+    p.add_argument("--guide-radius", type=int, default=4,
+                   help="luma-guided color upsampling window (model pixels); 0 = plain bilinear")
+    p.add_argument("--guide-eps", type=float, default=1e-2,
+                   help="guided upsampling edge threshold; larger = smoother color, less grain")
+    p.add_argument("--saturation", type=float, default=1.0, help="color strength multiplier")
     p.add_argument("--warmth", type=float, default=8.0,
                    help="cream tint for near-white highlights (Lab b units); 0 = raw model, <0 = cooler")
     p.add_argument("--highlight-desat", type=float, default=0.6,
@@ -47,6 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-audio", action="store_true")
     p.add_argument("--device", default=None, help="cpu | cuda (default: auto)")
     p.add_argument("--threads", type=int, default=None)
+    p.add_argument("--workers", type=int, default=3, help="threads for color conversion")
     p.add_argument("--crf", type=int, default=18, help="quality (x264 -crf / nvenc -cq); lower = better")
     p.add_argument("--stats", type=Path, default=None, help="write JSON run stats here")
     return p
@@ -57,6 +70,9 @@ def run(args: argparse.Namespace) -> dict:
                         y_to_gray_small)
 
     info = probe(args.input)
+    if args.start and info.duration and args.start >= info.duration:
+        sys.exit(f"--start {args.start:g}s is past the end of {args.input} "
+                 f"({info.duration:.1f}s long)")
     w, h = even_size(info)
     span = args.duration or max(info.duration - (args.start or 0), 0)
     total = int(round(span * info.fps)) or None
@@ -71,7 +87,13 @@ def run(args: argparse.Namespace) -> dict:
           f"stride={args.stride} batch={args.batch} encoder={encoder} ffmpeg={ffmpeg_exe()} "
           f"load={load_s:.1f}s input={w}x{h}@{info.fps}fps frames≈{total}", file=sys.stderr)
 
-    smoother = ChromaSmoother(args.smooth)
+    smoother = ChromaSmoother(args.smooth) if args.flow == "off" else FlowSmoother(args.smooth)
+    # Optical flow is needed for motion-tracked smoothing, and for the flicker_warped stats when
+    # they are written to a file (cheapest preset if only the stats need it).
+    tracker = None
+    if (args.flow != "off" and args.smooth > 0) or args.stats:
+        tracker = MotionTracker(args.flow if args.flow != "off" else "ultrafast")
+    motion_flicker = MotionFlicker(2)
     cut_detector = SceneCutDetector(args.cut_threshold)
     raw_seq: list[np.ndarray] = []
     smooth_seq: list[np.ndarray] = []
@@ -79,7 +101,8 @@ def run(args: argparse.Namespace) -> dict:
     errors: list[BaseException] = []
     stop = threading.Event()
 
-    # Reader thread: decode native YUV, make the small gray model input, detect scene cuts.
+    # Reader thread: decode native YUV, make the small gray model input, detect scene cuts,
+    # compute optical flow from the previous frame.
     in_q: queue.Queue = queue.Queue(maxsize=max(16, args.stride * args.batch * 2))
 
     def reader():
@@ -88,10 +111,12 @@ def run(args: argparse.Namespace) -> dict:
                 if stop.is_set():
                     break
                 gray = y_to_gray_small(y, args.size)
+                gray_full = y_to_gray_small(y, u.shape)  # guide for color upsampling
                 # cut detector works on a 0..100 lightness-like scale
                 cut = cut_detector(cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
                                    .astype(np.float32) * (100.0 / 255.0))
-                in_q.put((gray, (y, u, v), cut))
+                motion = tracker(gray, cut) if tracker else None
+                in_q.put((gray, (y, u, v, gray_full, motion), cut))
         except BaseException as e:  # noqa: BLE001
             errors.append(e)
         finally:
@@ -112,21 +137,40 @@ def run(args: argparse.Namespace) -> dict:
                          start=args.start, duration=args.duration, crf=args.crf,
                          pix_fmt="yuv420p", encoder=encoder)
 
+    def make_chroma(it, ab_s):
+        y, u0, v0, gray_full, _ = it.payload
+        u, v = chroma_uv(it.model_input, ab_s, u0.shape, args.warmth, args.highlight_desat,
+                         gray_full=gray_full, guide_radius=args.guide_radius,
+                         guide_eps=args.guide_eps, saturation=args.saturation)
+        if args.side_by_side:
+            return np.hstack([y, y]), np.hstack([u0, u]), np.hstack([v0, v])
+        return y, u, v
+
+    # Smoothing is sequential; chroma conversion runs in a small thread pool (OpenCV releases
+    # the GIL), and frames are written in order.
+    pool = ThreadPoolExecutor(max_workers=max(1, args.workers))
+    pending: collections.deque = collections.deque()
+
     def write_loop():
         try:
             while (it := out_q.get()) is not _END:
-                if it.cut:
-                    smoother.reset()
-                ab_s = smoother(it.ab)
-                y, u0, v0 = it.payload
-                u, v = chroma_uv(it.model_input, ab_s, u0.shape, args.warmth,
-                                args.highlight_desat)
-                if args.side_by_side:
-                    y, u, v = np.hstack([y, y]), np.hstack([u0, u]), np.hstack([v0, v])
-                writer.write_yuv(y, u, v)
+                motion = it.payload[4]
+                if args.flow == "off":
+                    if it.cut:
+                        smoother.reset()
+                    ab_s = smoother(it.ab)
+                else:
+                    ab_s = smoother(it.ab, motion)  # motion is None on cuts -> fresh start
+                if tracker:
+                    motion_flicker.update(motion, [it.ab, ab_s])
+                pending.append(pool.submit(make_chroma, it, ab_s))
+                while len(pending) > 2 * args.workers:
+                    writer.write_yuv(*pending.popleft().result())
                 raw_seq.append(it.ab[::16, ::16].copy())
                 smooth_seq.append(ab_s[::16, ::16].copy())
                 cuts.append(it.cut)
+            while pending:
+                writer.write_yuv(*pending.popleft().result())
         except BaseException as e:  # noqa: BLE001
             errors.append(e)
             stop.set()
@@ -155,15 +199,19 @@ def run(args: argparse.Namespace) -> dict:
                 in_q.get_nowait()
             except queue.Empty:
                 threads[0].join(timeout=0.1)
+        pool.shutdown(wait=True, cancel_futures=True)
         writer.close()
     if errors:
         raise errors[0]
     proc_s = time.time() - t1
     n = len(cuts)
 
+    warped = [round(x, 3) for x in motion_flicker.scores()] if tracker else [None, None]
     stats = {
         "input": str(args.input), "output": str(args.output), "model": args.model,
-        "device": str(device), "size": args.size, "smooth": args.smooth,
+        "device": str(device), "size": args.size, "smooth": args.smooth, "flow": args.flow,
+        "guide_radius": args.guide_radius, "guide_eps": args.guide_eps,
+        "saturation": args.saturation,
         "stride": args.stride, "batch": args.batch, "half": colorizer.half, "encoder": encoder,
         "warmth": args.warmth, "highlight_desat": args.highlight_desat,
         "frames": n, "keyframes": n_keys, "fps": info.fps, "model_load_s": round(load_s, 1),
@@ -171,6 +219,9 @@ def run(args: argparse.Namespace) -> dict:
         "scene_cuts": int(sum(cuts[1:])),
         "flicker_raw": round(flicker_score(raw_seq, cuts), 3),
         "flicker_smoothed": round(flicker_score(smooth_seq, cuts), 3),
+        # same, but following motion (lower = steadier colors on moving objects)
+        "flicker_warped_raw": warped[0],
+        "flicker_warped": warped[1],
     }
     print(json.dumps(stats, indent=2), file=sys.stderr)
     if args.stats:
@@ -185,6 +236,10 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"input not found: {args.input}")
     if args.stride < 1 or args.batch < 1:
         sys.exit("--stride and --batch must be >= 1")
+    if args.smooth is None:
+        args.smooth = 0.6 if args.flow == "off" else 0.9
+    if not 0.0 <= args.smooth < 1.0:
+        sys.exit("--smooth must be in [0, 1)")
     run(args)
 
 

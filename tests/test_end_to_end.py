@@ -39,3 +39,18 @@ def test_colorize_with_stride_and_batch(tmp_path):
     assert s["frames"] == 10
     assert s["keyframes"] < s["frames"]
     assert len(list(read_frames(out, probe(out)))) == 10
+
+
+def test_colorize_flow_off_unguided_side_by_side(tmp_path):
+    """Plain per-pixel smoothing, bilinear chroma, side-by-side output, one worker."""
+    src, out, stats = tmp_path / "bw.mp4", tmp_path / "color.mp4", tmp_path / "stats.json"
+    subprocess.run([ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc=size=192x108:rate=8:duration=1",
+                    "-vf", "format=gray,format=yuv420p", "-c:v", "libx264", str(src)], check=True)
+    main([str(src), "-o", str(out), "--model", "tiny", "--size", "256", "--flow", "off",
+          "--guide-radius", "0", "--side-by-side", "--workers", "1", "--no-audio",
+          "--stats", str(stats)])
+    info = probe(out)
+    assert (info.width, info.height) == (384, 108)
+    s = json.loads(stats.read_text())
+    assert s["frames"] == 8 and s["smooth"] == 0.6 and s["flicker_warped"] is not None

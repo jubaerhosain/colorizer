@@ -158,7 +158,8 @@ class FrameWriter:
             cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq",
                     "-rc", "vbr", "-cq", str(crf), "-b:v", "0"]
         else:
-            cmd += ["-c:v", "libx264", "-preset", preset, "-crf", str(crf)]
+            cmd += ["-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+                    "-x264-params", "chroma-qp-offset=-2"]  # more bits for color
         cmd += ["-pix_fmt", "yuv420p", *tags, "-movflags", "+faststart", "-shortest", str(out_path)]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
 

@@ -11,6 +11,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .guided import guided_upsample_planes
+
 _DDCOLOR_ROOT = Path(__file__).resolve().parents[2] / "third_party" / "DDColor"
 
 MODELS = {
@@ -117,9 +119,11 @@ _KR, _KB = 0.2126, 0.0722
 _KG = 1.0 - _KR - _KB
 
 
-def y_to_gray_small(y: np.ndarray, size: int) -> np.ndarray:
-    """Limited-range luma plane (H, W) -> full-range grayscale (size, size) uint8 for the model."""
-    small = cv2.resize(y, (size, size), interpolation=cv2.INTER_AREA).astype(np.float32)
+def y_to_gray_small(y: np.ndarray, size: int | tuple[int, int]) -> np.ndarray:
+    """Limited-range luma plane (H, W) -> full-range grayscale uint8, resized to size
+    (an int for a square, or (h, w))."""
+    h, w = (size, size) if isinstance(size, int) else size
+    small = cv2.resize(y, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)
     return np.clip((small - 16.0) * (255.0 / 219.0) + 0.5, 0, 255).astype(np.uint8)
 
 
@@ -129,30 +133,38 @@ def gray_to_bgr(gray: np.ndarray) -> np.ndarray:
 
 def chroma_uv(gray_small: np.ndarray, ab_small: np.ndarray,
               out_hw: tuple[int, int], warmth: float = 0.0,
-              highlight_desat: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+              highlight_desat: float = 0.0, gray_full: np.ndarray | None = None,
+              guide_radius: int = 0, guide_eps: float = 1e-2,
+              saturation: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
     """Colorize the small gray frame with ab, convert to BT.709 limited-range Cb/Cr and
-    resize to the 4:2:0 chroma plane size out_hw = (H/2, W/2).
+    upsample to the 4:2:0 chroma plane size out_hw = (H/2, W/2).
+
+    gray_full: full-range gray at out_hw (from the source luma). When given with guide_radius > 0,
+    Cb/Cr are upsampled with a luma-guided filter so color follows the real edges; otherwise
+    they are upsampled bilinearly.
 
     Highlight treatment (ramps in from Lab L=60 to L=90, so skin/walls are untouched):
     highlight_desat in [0, 1] removes that fraction of the predicted chroma, and warmth adds
     a cream tint (Lab b). DDColor is near-indifferent between cream and lavender for white
-    fabric, so this keeps whites consistently warm-neutral."""
+    fabric, so this keeps whites consistently warm-neutral. saturation scales all chroma."""
     g = gray_small.astype(np.float32) / 255.0
     l_small = cv2.cvtColor(cv2.merge([g, g, g]), cv2.COLOR_BGR2Lab)[:, :, :1]
-    lab = np.concatenate([l_small, ab_small.astype(np.float32)], axis=-1)
+    ab = ab_small.astype(np.float32) * saturation
     if highlight_desat or warmth:
         # 0 below L=60, ramping to 1 at L=90: only near-white areas are affected
         roll = np.clip((l_small - 60.0) / 30.0, 0.0, 1.0)
         if highlight_desat:
-            lab[:, :, 1:] *= 1.0 - highlight_desat * roll
+            ab *= 1.0 - highlight_desat * roll
         if warmth:
-            lab[:, :, 2:] += warmth * roll
+            ab[:, :, 1:] += warmth * roll
+    lab = np.concatenate([l_small, ab], axis=-1)
     bgr = np.clip(cv2.cvtColor(lab, cv2.COLOR_LAB2BGR), 0.0, 1.0)
     b, gch, r = bgr[:, :, 0], bgr[:, :, 1], bgr[:, :, 2]
     yp = _KR * r + _KG * gch + _KB * b
-    cb = (b - yp) / (2.0 * (1.0 - _KB))
-    cr = (r - yp) / (2.0 * (1.0 - _KR))
-    uv = np.stack([cb, cr], axis=-1) * 224.0 + 128.0
-    uv = cv2.resize(uv, (out_hw[1], out_hw[0]), interpolation=cv2.INTER_LINEAR)
-    uv = np.clip(uv + 0.5, 0, 255).astype(np.uint8)
-    return uv[:, :, 0], uv[:, :, 1]
+    cb = (b - yp) * (224.0 / (2.0 * (1.0 - _KB))) + 128.0
+    cr = (r - yp) * (224.0 / (2.0 * (1.0 - _KR))) + 128.0
+    guided = gray_full is not None and guide_radius > 0
+    guide_full = gray_full.astype(np.float32) / 255.0 if guided else None
+    u, v = guided_upsample_planes(g, [cb, cr], guide_full, guide_radius if guided else 0,
+                                  guide_eps, out_hw=out_hw)
+    return (np.clip(u + 0.5, 0, 255).astype(np.uint8), np.clip(v + 0.5, 0, 255).astype(np.uint8))
